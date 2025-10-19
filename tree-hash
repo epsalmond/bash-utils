@@ -144,16 +144,35 @@ hashes_verify() {
   fi
 }
 
-
 hashes_create () {
-  find "$1" -type f -size +0c ! -name '.*.sha256' \
+  FIND_SELECTION_ARGS=(-type f -size +0c ! -name '.*.sha256')
+  if [ "$PRINT_PROGRESS_BAR" ]; then
+    TOTAL=$(find "$1" "${FIND_SELECTION_ARGS[@]}" | wc -l)
+    progress_bar create "$TOTAL"
+    export PRINT_PROGRESS_BAR
+  fi
+
+  find "$1" "${FIND_SELECTION_ARGS[@]}" \
    -execdir sh -c '
    filename="${1#./}"  # remove leading dot-slash
    shafile=".${filename}.sha256"
-   [ -e "$shafile" ] && exit 0
+   if [ -e "$shafile" ]; then
+     [ "$PRINT_PROGRESS_BAR" ] && echo "$filename already hashed"
+     exit 0
+   fi
    echo "hashing $PWD/$filename -> $shafile"
-   sha=$(cat "$1" | sha256sum | cut -d " " -f 1) && echo "$sha" > "$shafile"' -- {} \; 
-   # we don't > directly into the sha file in case we get killed while computing
+
+   sha=$(cat "$1" | sha256sum | cut -d " " -f 1) && echo "$sha" > "$shafile"
+   ' -- {} \; > "$OUTPUT_PIPE" &
+  if [ "$PRINT_PROGRESS_BAR" ]; then
+    while IFS= read -r line; do
+      progress_bar advance 1
+    done < "$OUTPUT_PIPE"
+    progress_bar finish
+  else
+    cat "$OUTPUT_PIPE"
+    rm -f "$OUTPUT_PIPE"
+  fi
 }
 
 # just print any filenames missing hashes
