@@ -1,0 +1,259 @@
+#!/bin/bash
+
+# tired of verifying data integrity over terabytes of data
+# this makes data integrity portable and resumable verification easy
+# 
+# usage: ./hashes.sh {create|verify|unverify|remove_all_hashes|clear-failed|hide|reverify|confirm} <directory>
+
+# we create .<filename>.sha256 files alongside each file. copy this to backup drive
+# when verifying, we create *.verification.passed or .failed so we can resume
+# do not copy these verification files to backup drives - or do and then just unverify
+
+# default behavior is to print to stdout as if we might be redirected to a file
+# user can specify verbosity or get a progress bar instead
+
+# sha256 tree and dump it to file alongside
+# can re-run on tree and it automatically resumes
+
+# todo: test artifact generation
+# todo: standardize output so it can be used for input
+# todo: progress bars
+# todo: rewrite in rust
+
+
+# these are defaults. pass in as env vars for now.
+# QUIET_MODE=false 
+# PRINT_PROGRESS_BAR=false
+
+# todo: qnap tmp directory fills up. detect if we are qnap and just drop the tmp file in home 
+#OUTPUT_PIPE="$(mktemp -u)"
+OUTPUT_PIPE="$HOME/tree-hash_pipe.$$"
+
+mkfifo "$OUTPUT_PIPE"
+[ -e "$OUTPUT_PIPE" ] || exit 71
+
+trap 'kill $!; rm -f "$OUTPUT_PIPE"; echo -e "\navenge me"; exit' INT TERM
+trap 'echo "quack"' SIGUSR1
+
+# shellcheck disable=SC2317,SC2329
+progress_bar() {
+  [[ $PRINT_PROGRESS_BAR == false ]] && return
+  # verbs: create, progress_add_to_total, progress_advance, progress_finish
+  # [ -v PROGRESS_TOTAL ] || PROGRESS_TOTAL=1
+  # [ -v PROGRESS_CURRENT ] || PROGRESS_CURRENT=1
+ 
+  progress_bar_create() {
+    PROGRESS_TOTAL="$1"
+    PROGRESS_CURRENT=0
+    progress_bar_print
+  }
+  progress_bar_print() {
+    echo -ne "Progress: $PROGRESS_CURRENT / $PROGRESS_TOTAL\r"
+  }
+  # TODO: a million files will make the user sit for 30 seconds with no update. Use this instead.
+  progress_add_to_total() {
+    PROGRESS_TOTAL=$((PROGRESS_TOTAL + $1))
+    progress_bar_print
+  }
+  progress_advance() {
+    PROGRESS_CURRENT=$((PROGRESS_CURRENT + $1))
+    progress_bar_print
+  }
+  progress_finish() {
+    PROGRESS_CURRENT=$PROGRESS_TOTAL
+    progress_bar_print
+    echo -e "\ndone!"
+    rm -f "$OUTPUT_PIPE"
+  }
+
+  case $1 in
+    create)
+      progress_bar_create "$2"
+      ;;
+    add_to_total)
+      progress_add_to_total "$2"
+      ;; 
+    advance)
+      progress_advance "$2"
+      ;;
+    finish)
+      progress_finish
+      ;;
+  esac
+}
+
+output () {
+  # placeholder
+  [[ ! $QUIET_MODE == true ]] && echo "$1"
+}
+
+# here we might:
+# construct and print a progress bar
+# -- includes getting the total
+# -- progress bar might be in bytes OR files processed
+# format and return output
+# write to output files
+# functions should return exactly one line per file
+# INFO will print a line for every file processed
+# default only prints when something unusual happened
+
+# hashes_verify_output_wrapper(){
+# TODO: dry up the output functionality
+# }
+
+# verify all sha256 files in tree
+# creates .verified files alongside
+# automatically resumes
+hashes_verify() {
+  # TODO: dry in outer function
+
+  FIND_SELECTION_ARGS=(-type f -size 65c -name ".*.sha256")
+  if [ "$PRINT_PROGRESS_BAR" ]; then 
+    TOTAL=$(find "$1" "${FIND_SELECTION_ARGS[@]}" | wc -l)
+    progress_bar create "$TOTAL"
+  fi
+  find "$1" "${FIND_SELECTION_ARGS[@]}" \
+  -exec bash -c '
+  shafilename="${1##*/}"            # extract filename
+  directory="${1%/*}"             # extract directory
+  basefilename="${shafilename%.sha256}"     # strip .sha256 suffix
+  basefilename="${basefilename#.}"      # strip leading dot
+
+  [ -e "$1.verification.failed" ] && echo "$1 has already failed verification" && exit 0
+  [ -e "$1.verification.passed" ] && echo "$1 has already been verified" && exit 0
+  
+  expected=$(cat "$1" | cut -d " " -f 1)
+  actual=$(cat "$directory/$basefilename" | sha256sum | cut -d " " -f 1)
+
+  if [ "$expected" != "$actual" ]; then
+    echo "$f expected: $expected got: $actual" 
+    touch "$1.verification.failed"
+  else
+    echo "verified: $directory/$basefilename"
+    touch "$1.verification.passed"
+  fi
+  ' -- {} \; > "$OUTPUT_PIPE" &
+  if [ "$PRINT_PROGRESS_BAR" ]; then 
+    while IFS= read -r line; do
+      progress_bar advance 1
+    done < "$OUTPUT_PIPE"
+    progress_bar finish 
+  else
+    cat "$OUTPUT_PIPE"
+    rm -f "$OUTPUT_PIPE"
+  fi
+}
+
+
+hashes_create () {
+  find "$1" -type f -size +0c ! -name '.*.sha256' \
+   -execdir sh -c '
+   filename="${1#./}"  # remove leading dot-slash
+   shafile=".${filename}.sha256"
+   [ -e "$shafile" ] && exit 0
+   echo "hashing $PWD/$filename -> $shafile"
+   sha=$(cat "$1" | sha256sum | cut -d " " -f 1) && echo "$sha" > "$shafile"' -- {} \; 
+   # we don't > directly into the sha file in case we get killed while computing
+}
+
+# just print any filenames missing hashes
+hashes_confirm() {
+  find "$1" -type f ! -name '.*.sha256*' \
+  -exec bash -c '
+  basefilename="${1##*/}"           # extract filename
+  directory="${1%/*}"             # extract directory
+  [ -e "$directory/.$basefilename.sha256" ]  && exit 0
+  echo "$1 hash MISSING"
+  ' -- {} \;
+}
+
+# re-check files by removing .verification.* and calling verify
+# there should not be both .passed and .failed so this is probably fine
+# why not just unverify? because.
+hashes_reverify() {
+  export -f hashes_verify
+  find "$1" -type f -size 0c -name '.*.sha256.verification.*' -delete \
+  -exec bash -c '
+  verification_filename="${1##*/}"                # extract filename
+  directory="${1%/*}"                       # extract directory
+  sha_filename="${verification_filename%.verification.*}"     # strip .verification.* suffix
+  echo "re-verifying $directory/$sha_filename"
+  hashes_verify "$directory/$sha_filename"
+  ' -- {} \; 
+}
+
+# earlier versions did not hide in dotfiles (probably will remove this function)
+hashes_hide () {
+  find "$1" -type f -size 65c -name '*.sha256' ! -name '.*'  \
+  -exec bash -c '
+  sha_filename="${1##*/}"            # extract filename
+  new_sha_filename=".${sha_filename}"     # make hidden
+  directory="${1%/*}"             # extract directory
+
+  [ -e "$directory/$new_sha_filename" ] && echo "$directory/$new_sha_filename already exists, skipping" && exit 0
+
+  mv -n "$directory/$sha_filename" "$directory/$new_sha_filename"
+  [ -e "$directory/$sha_filename.verification.passed" ] && mv -vn "$directory/$sha_filename.verification.passed" "$directory/$new_sha_filename.verification.passed"
+  [ -e "$directory/$sha_filename.verification.failed" ] && mv -vn "$directory/$sha_filename.verification.failed" "$directory/$new_sha_filename.verification.failed"
+  ' -- {} \;
+}
+
+# Get all files we likely generated hashes for
+# and see if they have .verification.passed
+# if so, remove the .passed but leave the hash
+hashes_unverify() {
+  find "$1" -type f -size 0c -name '.*.sha256.verification.passed' \
+  -delete -exec echo "removed {}" \;
+}
+
+# quick way to retry failed verifications
+# why would it work this time? cosmic rays.
+hashes_clear_failed() {
+  find "$1" -type f -size 0c -name '.*.sha256.verification.failed' \
+  -delete -exec echo "removed {}" \;
+}
+
+# Remove all .sha256 files in tree.
+# named this really explicitly because you could lose
+# days of hashing real quick.
+hashes_remove_all_hashes() {
+  find "$1" -type f -name '.*.sha256' -exec sh -c '
+  rm "$1" 
+  [ -e "$1.verification.passed" ] && rm "$1.verification.passed"
+  [ -e "$1.verification.failed" ] && rm "$1.verification.failed"
+  ' -- {} \; \
+  -exec echo "removed hash {}" \;
+}
+
+export -f progress_bar
+
+case $1 in
+  create)
+    hashes_create "$2"
+    ;;
+  verify)
+    hashes_verify "$2"
+    ;;
+  unverify)
+    hashes_unverify "$2"
+    ;;
+  remove_all_hashes)
+    hashes_remove_all_hashes "$2"
+    ;;
+  clear-failed)
+    hashes_clear_failed "$2"
+    ;;
+  hide)
+    hashes_hide "$2"
+    ;;
+  reverify)
+    hashes_reverify "$2"
+    ;;
+  confirm)
+    hashes_confirm "$2"
+    ;;
+  *)
+    echo "Usage: $0 {create|verify|unverify|remove_all_hashes|clear-failed|hide|reverify|confirm} <directory>"
+    exit 2
+    ;;
+esac
